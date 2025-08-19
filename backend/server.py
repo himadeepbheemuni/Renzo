@@ -245,7 +245,7 @@ async def get_performance(performance_id: str):
     return Performance(**performance_doc)
 
 @api_router.post("/performances/{performance_id}/like")
-async def like_performance(performance_id: str, current_user_id: str = security):
+async def like_performance(performance_id: str, current_user_id: str = Depends(get_current_user)):
     # Check if performance exists
     performance = await db.performances.find_one({"id": performance_id})
     if not performance:
