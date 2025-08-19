@@ -1,5 +1,7 @@
-from fastapi import FastAPI, APIRouter, HTTPException, status, Depends
+from fastapi import FastAPI, APIRouter, HTTPException, status, Depends, File, UploadFile, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -13,6 +15,8 @@ from datetime import datetime, timezone
 import bcrypt
 import jwt
 from passlib.context import CryptContext
+import shutil
+import mimetypes
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -22,8 +26,17 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
+# Create uploads directory
+UPLOAD_DIR = ROOT_DIR / "uploads"
+UPLOAD_DIR.mkdir(exist_ok=True)
+(UPLOAD_DIR / "videos").mkdir(exist_ok=True)
+(UPLOAD_DIR / "thumbnails").mkdir(exist_ok=True)
+
 # Create the main app
 app = FastAPI(title="Renzo API", description="Talent collaboration platform")
+
+# Mount static files
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -33,6 +46,23 @@ security = HTTPBearer()
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SECRET_KEY = os.environ.get("SECRET_KEY", "renzo-secret-key-change-in-production")
 ALGORITHM = "HS256"
+
+# Allowed file types
+ALLOWED_VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/avi": ".avi",
+    "video/mov": ".mov",
+    "video/wmv": ".wmv",
+    "video/webm": ".webm"
+}
+
+ALLOWED_IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg", 
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp"
+}
 
 # Helper functions
 def hash_password(password: str) -> str:
@@ -55,6 +85,11 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         return user_id
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+async def save_upload_file(upload_file: UploadFile, destination: Path) -> None:
+    """Save uploaded file to destination"""
+    with open(destination, "wb") as buffer:
+        shutil.copyfileobj(upload_file.file, buffer)
 
 # Models
 class User(BaseModel):
@@ -90,10 +125,13 @@ class UserProfile(BaseModel):
 class Performance(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
+    user_name: Optional[str] = None
+    user_talent: Optional[str] = None
     title: str
     description: Optional[str] = None
     video_url: Optional[str] = None
     audio_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
     tags: List[str] = []
     views: int = 0
     likes: int = 0
@@ -102,8 +140,6 @@ class Performance(BaseModel):
 class PerformanceCreate(BaseModel):
     title: str
     description: Optional[str] = None
-    video_url: Optional[str] = None
-    audio_url: Optional[str] = None
     tags: List[str] = []
 
 class Collaboration(BaseModel):
@@ -208,12 +244,82 @@ async def get_user_by_id(user_id: str):
     
     return User(**user_doc)
 
+# File Upload Routes
+@api_router.post("/upload/video")
+async def upload_video(
+    file: UploadFile = File(...),
+    current_user_id: str = Depends(get_current_user)
+):
+    # Validate file type
+    if file.content_type not in ALLOWED_VIDEO_TYPES:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Invalid file type. Allowed types: {list(ALLOWED_VIDEO_TYPES.keys())}"
+        )
+    
+    # Generate unique filename
+    file_extension = ALLOWED_VIDEO_TYPES[file.content_type]
+    filename = f"{uuid.uuid4()}{file_extension}"
+    file_path = UPLOAD_DIR / "videos" / filename
+    
+    # Save file
+    await save_upload_file(file, file_path)
+    
+    # Return file URL
+    file_url = f"/uploads/videos/{filename}"
+    return {"video_url": file_url, "filename": filename}
+
+@api_router.post("/upload/thumbnail")
+async def upload_thumbnail(
+    file: UploadFile = File(...),
+    current_user_id: str = Depends(get_current_user)
+):
+    # Validate file type
+    if file.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Invalid file type. Allowed types: {list(ALLOWED_IMAGE_TYPES.keys())}"
+        )
+    
+    # Generate unique filename
+    file_extension = ALLOWED_IMAGE_TYPES[file.content_type]
+    filename = f"{uuid.uuid4()}{file_extension}"
+    file_path = UPLOAD_DIR / "thumbnails" / filename
+    
+    # Save file
+    await save_upload_file(file, file_path)
+    
+    # Return file URL
+    file_url = f"/uploads/thumbnails/{filename}"
+    return {"thumbnail_url": file_url, "filename": filename}
+
 # Performance Routes
 @api_router.post("/performances", response_model=Performance)
-async def create_performance(performance_data: PerformanceCreate, current_user_id: str = Depends(get_current_user)):
+async def create_performance(
+    title: str = Form(...),
+    description: str = Form(None),
+    tags: str = Form(""),
+    video_url: str = Form(None),
+    thumbnail_url: str = Form(None),
+    current_user_id: str = Depends(get_current_user)
+):
+    # Get user info
+    user_doc = await db.users.find_one({"id": current_user_id})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Parse tags
+    tag_list = [tag.strip() for tag in tags.split(",") if tag.strip()] if tags else []
+    
     performance = Performance(
         user_id=current_user_id,
-        **performance_data.dict()
+        user_name=user_doc["name"],
+        user_talent=user_doc["talent"],
+        title=title,
+        description=description,
+        video_url=video_url,
+        thumbnail_url=thumbnail_url,
+        tags=tag_list
     )
     
     await db.performances.insert_one(performance.dict())
@@ -221,12 +327,12 @@ async def create_performance(performance_data: PerformanceCreate, current_user_i
 
 @api_router.get("/performances", response_model=List[Performance])
 async def get_performances(limit: int = 20, skip: int = 0):
-    performances = await db.performances.find().skip(skip).limit(limit).to_list(length=None)
+    performances = await db.performances.find().sort("created_at", -1).skip(skip).limit(limit).to_list(length=None)
     return [Performance(**perf) for perf in performances]
 
 @api_router.get("/performances/my", response_model=List[Performance])
 async def get_my_performances(current_user_id: str = Depends(get_current_user)):
-    performances = await db.performances.find({"user_id": current_user_id}).to_list(length=None)
+    performances = await db.performances.find({"user_id": current_user_id}).sort("created_at", -1).to_list(length=None)
     return [Performance(**perf) for perf in performances]
 
 @api_router.get("/performances/{performance_id}", response_model=Performance)
@@ -264,7 +370,7 @@ async def like_performance(performance_id: str, current_user_id: str = Depends(g
             {"id": performance_id},
             {"$inc": {"likes": -1}}
         )
-        return {"message": "Performance unliked"}
+        return {"message": "Performance unliked", "liked": False}
     else:
         # Like
         await db.likes.insert_one({
@@ -277,7 +383,24 @@ async def like_performance(performance_id: str, current_user_id: str = Depends(g
             {"id": performance_id},
             {"$inc": {"likes": 1}}
         )
-        return {"message": "Performance liked"}
+        return {"message": "Performance liked", "liked": True}
+
+@api_router.delete("/performances/{performance_id}")
+async def delete_performance(performance_id: str, current_user_id: str = Depends(get_current_user)):
+    # Check if performance exists and belongs to user
+    performance = await db.performances.find_one({"id": performance_id, "user_id": current_user_id})
+    if not performance:
+        raise HTTPException(status_code=404, detail="Performance not found or access denied")
+    
+    # Delete performance
+    await db.performances.delete_one({"id": performance_id})
+    
+    # Delete associated likes
+    await db.likes.delete_many({"performance_id": performance_id})
+    
+    # TODO: Delete associated files
+    
+    return {"message": "Performance deleted successfully"}
 
 # Collaboration Routes
 @api_router.post("/collaborations", response_model=Collaboration)
@@ -392,6 +515,7 @@ async def startup_db_client():
     await db.performances.create_index("user_id")
     await db.performances.create_index("created_at")
     await db.collaborations.create_index([("initiator_id", 1), ("target_id", 1)])
+    await db.likes.create_index([("user_id", 1), ("performance_id", 1)], unique=True)
     logger.info("Database indexes created successfully")
 
 @app.on_event("shutdown")
