@@ -249,7 +249,7 @@ class RenzoAPITester:
             "Unauthorized Access",
             "GET",
             "me",
-            401
+            403  # FastAPI returns 403 for missing auth
         )
         
         # Restore token
