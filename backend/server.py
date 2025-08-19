@@ -339,7 +339,7 @@ async def respond_to_collaboration(collaboration_id: str, status: str, current_u
 
 # Dashboard/Analytics Routes
 @api_router.get("/dashboard/stats")
-async def get_dashboard_stats(current_user_id: str = security):
+async def get_dashboard_stats(current_user_id: str = Depends(get_current_user)):
     # Get user's performances
     performances = await db.performances.find({"user_id": current_user_id}).to_list(length=None)
     
