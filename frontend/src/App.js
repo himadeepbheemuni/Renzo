@@ -47,7 +47,7 @@ const Home = () => {
     try {
       const endpoint = authType === 'login' ? '/auth/login' : '/auth/register';
       const response = await axios.post(`${API}${endpoint}`, data);
-      localStorage.setItem('token', response.data.token);
+      localStorage.setItem('token', response.data.access_token);
       setShowAuthModal(false);
     } catch (e) {
       console.error('Auth error:', e);
