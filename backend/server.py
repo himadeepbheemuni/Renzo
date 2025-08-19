@@ -210,7 +210,7 @@ async def get_user_by_id(user_id: str):
 
 # Performance Routes
 @api_router.post("/performances", response_model=Performance)
-async def create_performance(performance_data: PerformanceCreate, current_user_id: str = security):
+async def create_performance(performance_data: PerformanceCreate, current_user_id: str = Depends(get_current_user)):
     performance = Performance(
         user_id=current_user_id,
         **performance_data.dict()
