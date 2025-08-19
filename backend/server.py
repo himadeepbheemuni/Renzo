@@ -179,7 +179,7 @@ async def get_current_user_profile(current_user_id: str = Depends(get_current_us
     return User(**{k: v for k, v in user_doc.items() if k != "password"})
 
 @api_router.put("/me", response_model=User)
-async def update_profile(profile_data: UserProfile, current_user_id: str = security):
+async def update_profile(profile_data: UserProfile, current_user_id: str = Depends(get_current_user)):
     user_dict = profile_data.dict()
     user_dict["updated_at"] = datetime.now(timezone.utc)
     
