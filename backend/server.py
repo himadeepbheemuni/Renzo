@@ -225,7 +225,7 @@ async def get_performances(limit: int = 20, skip: int = 0):
     return [Performance(**perf) for perf in performances]
 
 @api_router.get("/performances/my", response_model=List[Performance])
-async def get_my_performances(current_user_id: str = security):
+async def get_my_performances(current_user_id: str = Depends(get_current_user)):
     performances = await db.performances.find({"user_id": current_user_id}).to_list(length=None)
     return [Performance(**perf) for perf in performances]
 
