@@ -281,7 +281,7 @@ async def like_performance(performance_id: str, current_user_id: str = Depends(g
 
 # Collaboration Routes
 @api_router.post("/collaborations", response_model=Collaboration)
-async def request_collaboration(collab_data: CollaborationRequest, current_user_id: str = security):
+async def request_collaboration(collab_data: CollaborationRequest, current_user_id: str = Depends(get_current_user)):
     # Check if target user exists
     target_user = await db.users.find_one({"id": collab_data.target_id})
     if not target_user:
