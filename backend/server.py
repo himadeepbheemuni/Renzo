@@ -1,15 +1,18 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional
 import uuid
-from datetime import datetime
-
+from datetime import datetime, timezone
+import bcrypt
+import jwt
+from passlib.context import CryptContext
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -19,38 +22,348 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+# Create the main app
+app = FastAPI(title="Renzo API", description="Talent collaboration platform")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
+# Security
+security = HTTPBearer()
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+SECRET_KEY = os.environ.get("SECRET_KEY", "renzo-secret-key-change-in-production")
+ALGORITHM = "HS256"
 
-# Define Models
-class StatusCheck(BaseModel):
+# Helper functions
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    to_encode.update({"exp": datetime.now(timezone.utc).timestamp() + 86400})  # 24 hours
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = security):
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return user_id
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+# Models
+class User(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    name: str
+    email: EmailStr
+    talent: str
+    bio: Optional[str] = None
+    location: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    profile_image: Optional[str] = None
+    skills: List[str] = []
+    looking_for_collaboration: bool = True
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class UserCreate(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    talent: str
 
-# Add your routes to the router instead of directly to app
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserProfile(BaseModel):
+    name: str
+    talent: str
+    bio: Optional[str] = None
+    location: Optional[str] = None
+    skills: List[str] = []
+    looking_for_collaboration: bool = True
+
+class Performance(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    title: str
+    description: Optional[str] = None
+    video_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    tags: List[str] = []
+    views: int = 0
+    likes: int = 0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class PerformanceCreate(BaseModel):
+    title: str
+    description: Optional[str] = None
+    video_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    tags: List[str] = []
+
+class Collaboration(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    initiator_id: str
+    target_id: str
+    message: str
+    status: str = "pending"  # pending, accepted, rejected
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class CollaborationRequest(BaseModel):
+    target_id: str
+    message: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: User
+
+# Routes
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "Welcome to Renzo API - Where talent meets opportunity"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
+# Authentication Routes
+@api_router.post("/auth/register", response_model=TokenResponse)
+async def register(user_data: UserCreate):
+    # Check if user already exists
+    existing_user = await db.users.find_one({"email": user_data.email})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create new user
+    hashed_password = hash_password(user_data.password)
+    user = User(
+        name=user_data.name,
+        email=user_data.email,
+        talent=user_data.talent
+    )
+    
+    user_dict = user.dict()
+    user_dict["password"] = hashed_password
+    
+    await db.users.insert_one(user_dict)
+    
+    # Create access token
+    access_token = create_access_token({"sub": user.id})
+    
+    return TokenResponse(access_token=access_token, user=user)
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+@api_router.post("/auth/login", response_model=TokenResponse)
+async def login(user_data: UserLogin):
+    # Find user
+    user_doc = await db.users.find_one({"email": user_data.email})
+    if not user_doc or not verify_password(user_data.password, user_doc["password"]):
+        raise HTTPException(status_code=400, detail="Invalid email or password")
+    
+    user = User(**{k: v for k, v in user_doc.items() if k != "password"})
+    
+    # Create access token
+    access_token = create_access_token({"sub": user.id})
+    
+    return TokenResponse(access_token=access_token, user=user)
+
+# User Routes
+@api_router.get("/me", response_model=User)
+async def get_current_user_profile(current_user_id: str = security):
+    user_doc = await db.users.find_one({"id": current_user_id})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return User(**{k: v for k, v in user_doc.items() if k != "password"})
+
+@api_router.put("/me", response_model=User)
+async def update_profile(profile_data: UserProfile, current_user_id: str = security):
+    user_dict = profile_data.dict()
+    user_dict["updated_at"] = datetime.now(timezone.utc)
+    
+    await db.users.update_one(
+        {"id": current_user_id},
+        {"$set": user_dict}
+    )
+    
+    updated_user = await db.users.find_one({"id": current_user_id})
+    return User(**{k: v for k, v in updated_user.items() if k != "password"})
+
+@api_router.get("/talents", response_model=List[User])
+async def get_talents(limit: int = 20, skip: int = 0):
+    users = await db.users.find(
+        {"looking_for_collaboration": True},
+        {"password": 0}
+    ).skip(skip).limit(limit).to_list(length=None)
+    
+    return [User(**user) for user in users]
+
+@api_router.get("/users/{user_id}", response_model=User)
+async def get_user_by_id(user_id: str):
+    user_doc = await db.users.find_one({"id": user_id}, {"password": 0})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return User(**user_doc)
+
+# Performance Routes
+@api_router.post("/performances", response_model=Performance)
+async def create_performance(performance_data: PerformanceCreate, current_user_id: str = security):
+    performance = Performance(
+        user_id=current_user_id,
+        **performance_data.dict()
+    )
+    
+    await db.performances.insert_one(performance.dict())
+    return performance
+
+@api_router.get("/performances", response_model=List[Performance])
+async def get_performances(limit: int = 20, skip: int = 0):
+    performances = await db.performances.find().skip(skip).limit(limit).to_list(length=None)
+    return [Performance(**perf) for perf in performances]
+
+@api_router.get("/performances/my", response_model=List[Performance])
+async def get_my_performances(current_user_id: str = security):
+    performances = await db.performances.find({"user_id": current_user_id}).to_list(length=None)
+    return [Performance(**perf) for perf in performances]
+
+@api_router.get("/performances/{performance_id}", response_model=Performance)
+async def get_performance(performance_id: str):
+    performance_doc = await db.performances.find_one({"id": performance_id})
+    if not performance_doc:
+        raise HTTPException(status_code=404, detail="Performance not found")
+    
+    # Increment views
+    await db.performances.update_one(
+        {"id": performance_id},
+        {"$inc": {"views": 1}}
+    )
+    
+    performance_doc["views"] += 1
+    return Performance(**performance_doc)
+
+@api_router.post("/performances/{performance_id}/like")
+async def like_performance(performance_id: str, current_user_id: str = security):
+    # Check if performance exists
+    performance = await db.performances.find_one({"id": performance_id})
+    if not performance:
+        raise HTTPException(status_code=404, detail="Performance not found")
+    
+    # Check if already liked
+    existing_like = await db.likes.find_one({
+        "user_id": current_user_id,
+        "performance_id": performance_id
+    })
+    
+    if existing_like:
+        # Unlike
+        await db.likes.delete_one({"_id": existing_like["_id"]})
+        await db.performances.update_one(
+            {"id": performance_id},
+            {"$inc": {"likes": -1}}
+        )
+        return {"message": "Performance unliked"}
+    else:
+        # Like
+        await db.likes.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": current_user_id,
+            "performance_id": performance_id,
+            "created_at": datetime.now(timezone.utc)
+        })
+        await db.performances.update_one(
+            {"id": performance_id},
+            {"$inc": {"likes": 1}}
+        )
+        return {"message": "Performance liked"}
+
+# Collaboration Routes
+@api_router.post("/collaborations", response_model=Collaboration)
+async def request_collaboration(collab_data: CollaborationRequest, current_user_id: str = security):
+    # Check if target user exists
+    target_user = await db.users.find_one({"id": collab_data.target_id})
+    if not target_user:
+        raise HTTPException(status_code=404, detail="Target user not found")
+    
+    # Check if collaboration request already exists
+    existing_request = await db.collaborations.find_one({
+        "initiator_id": current_user_id,
+        "target_id": collab_data.target_id,
+        "status": "pending"
+    })
+    
+    if existing_request:
+        raise HTTPException(status_code=400, detail="Collaboration request already sent")
+    
+    collaboration = Collaboration(
+        initiator_id=current_user_id,
+        target_id=collab_data.target_id,
+        message=collab_data.message
+    )
+    
+    await db.collaborations.insert_one(collaboration.dict())
+    return collaboration
+
+@api_router.get("/collaborations/received", response_model=List[Collaboration])
+async def get_received_collaborations(current_user_id: str = security):
+    collaborations = await db.collaborations.find({"target_id": current_user_id}).to_list(length=None)
+    return [Collaboration(**collab) for collab in collaborations]
+
+@api_router.get("/collaborations/sent", response_model=List[Collaboration])
+async def get_sent_collaborations(current_user_id: str = security):
+    collaborations = await db.collaborations.find({"initiator_id": current_user_id}).to_list(length=None)
+    return [Collaboration(**collab) for collab in collaborations]
+
+@api_router.put("/collaborations/{collaboration_id}/respond")
+async def respond_to_collaboration(collaboration_id: str, status: str, current_user_id: str = security):
+    if status not in ["accepted", "rejected"]:
+        raise HTTPException(status_code=400, detail="Status must be 'accepted' or 'rejected'")
+    
+    # Check if collaboration exists and user is the target
+    collaboration = await db.collaborations.find_one({
+        "id": collaboration_id,
+        "target_id": current_user_id
+    })
+    
+    if not collaboration:
+        raise HTTPException(status_code=404, detail="Collaboration request not found")
+    
+    await db.collaborations.update_one(
+        {"id": collaboration_id},
+        {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}}
+    )
+    
+    return {"message": f"Collaboration request {status}"}
+
+# Dashboard/Analytics Routes
+@api_router.get("/dashboard/stats")
+async def get_dashboard_stats(current_user_id: str = security):
+    # Get user's performances
+    performances = await db.performances.find({"user_id": current_user_id}).to_list(length=None)
+    
+    # Calculate stats
+    total_performances = len(performances)
+    total_views = sum(perf.get("views", 0) for perf in performances)
+    total_likes = sum(perf.get("likes", 0) for perf in performances)
+    
+    # Get collaboration stats
+    sent_requests = await db.collaborations.count_documents({"initiator_id": current_user_id})
+    received_requests = await db.collaborations.count_documents({"target_id": current_user_id})
+    accepted_collaborations = await db.collaborations.count_documents({
+        "$or": [{"initiator_id": current_user_id}, {"target_id": current_user_id}],
+        "status": "accepted"
+    })
+    
+    return {
+        "total_performances": total_performances,
+        "total_views": total_views,
+        "total_likes": total_likes,
+        "sent_requests": sent_requests,
+        "received_requests": received_requests,
+        "accepted_collaborations": accepted_collaborations
+    }
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -70,6 +383,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+@app.on_event("startup")
+async def startup_db_client():
+    logger.info("Starting up Renzo API...")
+    # Create indexes for better performance
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("id", unique=True)
+    await db.performances.create_index("user_id")
+    await db.performances.create_index("created_at")
+    await db.collaborations.create_index([("initiator_id", 1), ("target_id", 1)])
+    logger.info("Database indexes created successfully")
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
+    logger.info("Database connection closed")
