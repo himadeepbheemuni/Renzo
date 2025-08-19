@@ -317,7 +317,7 @@ async def get_sent_collaborations(current_user_id: str = Depends(get_current_use
     return [Collaboration(**collab) for collab in collaborations]
 
 @api_router.put("/collaborations/{collaboration_id}/respond")
-async def respond_to_collaboration(collaboration_id: str, status: str, current_user_id: str = security):
+async def respond_to_collaboration(collaboration_id: str, status: str, current_user_id: str = Depends(get_current_user)):
     if status not in ["accepted", "rejected"]:
         raise HTTPException(status_code=400, detail="Status must be 'accepted' or 'rejected'")
     
