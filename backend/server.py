@@ -312,7 +312,7 @@ async def get_received_collaborations(current_user_id: str = Depends(get_current
     return [Collaboration(**collab) for collab in collaborations]
 
 @api_router.get("/collaborations/sent", response_model=List[Collaboration])
-async def get_sent_collaborations(current_user_id: str = security):
+async def get_sent_collaborations(current_user_id: str = Depends(get_current_user)):
     collaborations = await db.collaborations.find({"initiator_id": current_user_id}).to_list(length=None)
     return [Collaboration(**collab) for collab in collaborations]
 
