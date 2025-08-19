@@ -49,8 +49,11 @@ const Home = () => {
       const response = await axios.post(`${API}${endpoint}`, data);
       localStorage.setItem('token', response.data.access_token);
       setShowAuthModal(false);
+      // Refresh page to show authenticated state
+      window.location.reload();
     } catch (e) {
       console.error('Auth error:', e);
+      alert('Authentication failed. Please try again.');
     }
   };
 
