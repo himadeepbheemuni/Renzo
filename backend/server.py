@@ -46,7 +46,7 @@ def create_access_token(data: dict) -> str:
     to_encode.update({"exp": datetime.now(timezone.utc).timestamp() + 86400})  # 24 hours
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = security):
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         user_id = payload.get("sub")
