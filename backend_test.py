@@ -20,7 +20,7 @@ class RenzoAPITester:
             "talent": "Singer"
         }
 
-    def run_test(self, name, method, endpoint, expected_status, data=None, headers=None):
+    def run_test(self, name, method, endpoint, expected_status, data=None, headers=None, files=None):
         """Run a single API test"""
         url = f"{self.base_url}/{endpoint}" if not endpoint.startswith('http') else endpoint
         
@@ -29,6 +29,10 @@ class RenzoAPITester:
         
         if self.token and 'Authorization' not in headers:
             headers['Authorization'] = f'Bearer {self.token}'
+        
+        # Remove Content-Type for file uploads
+        if files:
+            headers.pop('Content-Type', None)
 
         self.tests_run += 1
         print(f"\n🔍 Testing {name}...")
@@ -39,7 +43,10 @@ class RenzoAPITester:
             if method == 'GET':
                 response = requests.get(url, headers=headers)
             elif method == 'POST':
-                response = requests.post(url, json=data, headers=headers)
+                if files:
+                    response = requests.post(url, data=data, files=files, headers=headers)
+                else:
+                    response = requests.post(url, json=data, headers=headers)
             elif method == 'PUT':
                 response = requests.put(url, json=data, headers=headers)
             elif method == 'DELETE':
